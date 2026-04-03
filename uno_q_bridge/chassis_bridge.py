@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 
 """
-ROS 2 node that bridges ROS topics with an Arduino UNO Q Router
-using MessagePack RPC over a UNIX domain socket.
+ROS 2 node that bridges ROS topics with an STM32-based controller
+through an Arduino UNO Q Router using MessagePack RPC.
 
-The node:
-- Subscribes to velocity commands (/cmd_vel)
-- Converts them to differential wheel speeds
-- Sends commands to the MCU
-- Receives encoder feedback
-- Publishes encoder ticks to ROS
+Responsibilities:
+- Forward /cmd_vel (Twist) directly to STM32
+- Receive encoder feedback from STM32
+- Publish encoder data to ROS
+
+No kinematics or control logic is implemented here.
 """
 
 import socket
@@ -21,10 +21,11 @@ from rclpy.node import Node
 
 from geometry_msgs.msg import Twist
 from std_msgs.msg import Int32MultiArray
+from std_msgs.msg import Float32MultiArray
 
 
 class UnoQBridge(Node):
-    """Bridge node for motor control and encoder feedback."""
+    """Bridge node for high-level command forwarding and encoder feedback."""
 
     SOCKET_PATH = "/var/run/arduino-router.sock"
 
@@ -35,11 +36,6 @@ class UnoQBridge(Node):
         self._request_id = 0
         self._socket = None
         self._connected = False
-
-        # Robot parameters (tune these)
-        self._wheel_base = 0.20      # meters (distance between wheels)
-        self._max_linear = 0.5       # m/s
-        self._max_pwm = 255
 
         # ROS interfaces
         self._cmd_sub = self.create_subscription(
@@ -55,6 +51,12 @@ class UnoQBridge(Node):
             10
         )
 
+        self._velocity_pub = self.create_publisher(
+            Float32MultiArray,
+            'wheel_velocities',
+            10
+        )
+
         self._connect_socket()
 
         self._rx_thread = threading.Thread(
@@ -65,12 +67,10 @@ class UnoQBridge(Node):
 
         self.get_logger().info("UNO Q Bridge node started")
 
-    # ------------------------------------------------------------------
-    # Socket handling
-    # ------------------------------------------------------------------
-
     def _connect_socket(self) -> None:
-        """Establish connection to the UNIX socket."""
+        """
+        Establish connection to the UNIX socket.
+        """
         try:
             self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self._socket.settimeout(1.0)
@@ -84,7 +84,9 @@ class UnoQBridge(Node):
             self.get_logger().error(f"Socket connection failed: {exc}")
 
     def _reconnect(self) -> None:
-        """Attempt to reconnect to the socket."""
+        """
+        Attempt to reconnect to the socket.
+        """
         self.get_logger().warning("Reconnecting...")
 
         try:
@@ -95,17 +97,24 @@ class UnoQBridge(Node):
 
         self._connect_socket()
 
-    # ------------------------------------------------------------------
-    # RPC
-    # ------------------------------------------------------------------
-
     def _next_request_id(self) -> int:
-        """Generate a new RPC request ID."""
+        """
+        Generate a new RPC request ID.
+        
+        Returns:
+            int: Unique request ID.
+        """
         self._request_id += 1
         return self._request_id
 
     def _send_rpc_request(self, method: str, params: list) -> None:
-        """Send a MessagePack RPC request."""
+        """
+        Send a MessagePack RPC request.
+        
+        Args:
+            method (str): RPC method name.
+            params (list): List of parameters for the RPC call.
+        """
         if not self._connected:
             self._reconnect()
             return
@@ -120,42 +129,29 @@ class UnoQBridge(Node):
             self.get_logger().error(f"Send failed: {exc}")
             self._connected = False
 
-    # ------------------------------------------------------------------
-    # Core logic
-    # ------------------------------------------------------------------
-
     def _cmd_vel_callback(self, msg: Twist) -> None:
-        """Convert velocity command to PWM wheel speeds."""
-        v = msg.linear.x
-        w = msg.angular.z
+        """
+        Forward Twist command directly to STM32.
 
-        # Differential drive kinematics
-        v_left = v - (w * self._wheel_base / 2.0)
-        v_right = v + (w * self._wheel_base / 2.0)
-
-        # Normalize to [-1, 1]
-        v_left_norm = max(min(v_left / self._max_linear, 1.0), -1.0)
-        v_right_norm = max(min(v_right / self._max_linear, 1.0), -1.0)
-
-        # Convert to PWM
-        pwm_left = int(v_left_norm * self._max_pwm)
-        pwm_right = int(v_right_norm * self._max_pwm)
+        Args:
+            msg (Twist): Velocity command.
+        """
+        linear_x = msg.linear.x
+        angular_z = msg.angular.z
 
         self.get_logger().debug(
-            f"PWM L:{pwm_left} R:{pwm_right}"
+            f"Forwarding cmd_vel -> vx: {linear_x:.3f}, wz: {angular_z:.3f}"
         )
 
         self._send_rpc_request(
-            "set_wheel_speeds",
-            [pwm_left, pwm_right]
+            "set_cmd_vel",
+            [linear_x, angular_z]
         )
 
-    # ------------------------------------------------------------------
-    # RX loop
-    # ------------------------------------------------------------------
-
     def _rx_loop(self) -> None:
-        """Continuously receive incoming messages."""
+        """
+        Continuously receive incoming messages.
+        """
         unpacker = msgpack.Unpacker(raw=False)
 
         while rclpy.ok():
@@ -183,30 +179,58 @@ class UnoQBridge(Node):
                 self._connected = False
 
     def _handle_incoming(self, msg) -> None:
-        """Handle incoming messages from router."""
-        try:
-            if isinstance(msg, list) and len(msg) >= 2:
-                method = msg[0]
-                params = msg[1]
+        """
+        Handle incoming messages from router.
 
-                if method == "encoder_update":
-                    self._publish_encoders(params)
+        Expected format (MessagePack notification):
+        [type, method, params]
+        """
+        try:
+            if isinstance(msg, list):
+                msg_type = msg[0]
+
+                # Notification (fire-and-forget from MCU)
+                if msg_type == 2 and len(msg) == 3:
+                    method = msg[1]
+                    params = msg[2]
+
+                    if method == "encoder_update":
+                        self._publish_encoders(params)
 
         except Exception as exc:
             self.get_logger().error(f"Invalid message: {exc}")
 
     def _publish_encoders(self, data: list) -> None:
-        """Publish encoder ticks."""
-        msg = Int32MultiArray()
-        msg.data = data
-        self._encoder_pub.publish(msg)
+        """
+        Publish encoder ticks and wheel velocities.
 
-    # ------------------------------------------------------------------
-    # Shutdown
-    # ------------------------------------------------------------------
+        Args:
+            data (list): [left_ticks, right_ticks, vel_left, vel_right]
+        """
+        try:
+            if len(data) != 4:
+                self.get_logger().warning("Invalid encoder packet size")
+                return
+
+            left_ticks, right_ticks, vel_left, vel_right = data
+
+            # Publish ticks
+            ticks_msg = Int32MultiArray()
+            ticks_msg.data = [int(left_ticks), int(right_ticks)]
+            self._encoder_pub.publish(ticks_msg)
+
+            # Publish velocities
+            vel_msg = Float32MultiArray()
+            vel_msg.data = [float(vel_left), float(vel_right)]
+            self._velocity_pub.publish(vel_msg)
+
+        except Exception as exc:
+            self.get_logger().error(f"Publish failed: {exc}")
 
     def destroy_node(self):
-        """Clean shutdown."""
+        """
+        Clean shutdown.
+        """
         try:
             if self._socket:
                 self._socket.close()
