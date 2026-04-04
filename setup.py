@@ -28,6 +28,7 @@ setup(
     entry_points={
         'console_scripts': [
             'uno_q_bridge = uno_q_bridge.uno_q_bridge:main',
+            'chassis_bridge = uno_q_bridge.chassis_bridge:main',
         ],
     },
 )
